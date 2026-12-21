@@ -16,9 +16,11 @@ load_dotenv()
 TOKEN = os.getenv("DISCORD_TOKEN")
 CODE_SECRET = os.getenv("CODE_SECRET", "TEST1234")
 
+# Rôles
 NOM_ROLE_NON_VERIFIE = "Non-vérifié"
 NOM_ROLE_CANDIDAT = "candidat"
 
+# Tous les rôles considérés comme "VA" (accès aux salons principaux)
 ROLES_VA = [
     "candidat",
     "va traffic",
@@ -26,12 +28,14 @@ ROLES_VA = [
     "va elite",
 ]
 
+# Rôles du staff qui voient TOUS les salons privés VA
 ROLES_STAFF = [
     "TEAM LEADER",
     "manager va",
     "CEO",
 ]
 
+# Design des salons VA
 NOM_CATEGORIE_VA = "——🟡——"
 FORMAT_SALON_VA = "╰🟡・{pseudo}"
 
@@ -212,12 +216,12 @@ async def envoyer_call_formation(guild: discord.Guild, vocal_id, message_formati
     return True
 
 
-# ---------- Commande !setup (optimisée) ----------
+# ---------- Commande !setup ----------
 @bot.command(name="setup")
 @commands.has_permissions(administrator=True)
 async def setup(ctx):
     guild = ctx.guild
-    await ctx.send("⏳ Configuration en cours, merci de patienter (cela peut prendre 1 à 2 minutes la première fois)...")
+    await ctx.send("⏳ Configuration en cours, merci de patienter...")
 
     role_non_verifie = await get_or_create_role(guild, NOM_ROLE_NON_VERIFIE)
     await get_or_create_role(guild, NOM_ROLE_CANDIDAT)
@@ -234,7 +238,6 @@ async def setup(ctx):
 
     cat_va = await get_or_create_category(guild, NOM_CATEGORIE_VA)
 
-    # Permissions de la catégorie VA
     await set_perm_if_needed(cat_va, guild.default_role, view_channel=False)
     await set_perm_if_needed(cat_va, role_non_verifie, view_channel=False)
     for r in roles_va:
@@ -244,7 +247,6 @@ async def setup(ctx):
 
     salon_accueil = await get_or_create_accueil(guild, role_non_verifie)
 
-    # Verrouillage des autres salons (uniquement si nécessaire)
     for channel in guild.channels:
         if channel.id == salon_accueil.id:
             continue
@@ -264,8 +266,38 @@ async def setup(ctx):
         f"- Rôle après code : `{NOM_ROLE_CANDIDAT}`\n"
         f"- Rôles VA autorisés : {', '.join(f'`{r.name}`' for r in roles_va) or 'aucun'}\n"
         f"- Catégorie VA : `{NOM_CATEGORIE_VA}`\n"
-        f"- Salon d'accueil : {salon_accueil.mention}"
+        f"- Salon d'accueil : {salon_accueil.mention}\n"
+        f"💡 Utilise `!lien-accueil` pour générer un lien direct vers ce salon."
     )
+
+
+# ---------- Commande !lien-accueil ----------
+@bot.command(name="lien-accueil")
+@commands.has_permissions(administrator=True)
+async def lien_accueil(ctx):
+    """Génère un lien d'invitation qui mène directement au salon d'accueil."""
+    salon = discord.utils.get(ctx.guild.text_channels, name=NOM_SALON_ACCUEIL)
+    if not salon:
+        await ctx.send(f"❌ Le salon `{NOM_SALON_ACCUEIL}` est introuvable. Lance `!setup` d'abord.")
+        return
+
+    try:
+        invite = await salon.create_invite(
+            max_age=0,          # 0 = n'expire jamais
+            max_uses=0,         # 0 = utilisations illimitées
+            unique=True,
+            reason="Lien d'accueil généré par le bot"
+        )
+        await ctx.send(
+            f"✅ Voici le lien d'invitation qui mène directement à {salon.mention} :\n"
+            f"**{invite.url}**"
+        )
+    except discord.Forbidden:
+        await ctx.send(
+            "❌ Le bot n'a pas la permission **Créer une invitation** sur ce salon."
+        )
+    except discord.HTTPException as e:
+        await ctx.send(f"❌ Impossible de créer l'invitation : `{e}`")
 
 
 @bot.event
