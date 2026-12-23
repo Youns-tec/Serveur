@@ -53,6 +53,10 @@ for _h in HEURES_POST_RAW.split(","):
 if not HEURES_POST:
     HEURES_POST = [(0, 0), (8, 0), (14, 0), (20, 0)]
 
+# Durées de suppression automatique (en secondes). 0 = désactivé.
+DELAI_SUPPRESSION_POST = int(os.getenv("DELAI_SUPPRESSION_POST", "300"))   # 5 minutes par défaut
+DELAI_SUPPRESSION_CALL = int(os.getenv("DELAI_SUPPRESSION_CALL", "600"))   # 10 minutes par défaut
+
 TIMEZONE = ZoneInfo("Europe/Paris")
 PLANIFIER_FILE = Path(__file__).parent / "calls_planifies.json"
 
@@ -166,6 +170,16 @@ async def set_perm_if_needed(channel, target, **perms):
             log.warning(f"❌ Permission refusée sur {channel.name} pour {target}")
 
 
+async def supprimer_message_apres(message: discord.Message, delai: int):
+    if delai <= 0 or message is None:
+        return
+    await asyncio.sleep(delai)
+    try:
+        await message.delete()
+    except (discord.NotFound, discord.Forbidden):
+        pass
+
+
 async def get_or_create_category(guild: discord.Guild, name: str):
     cat = discord.utils.get(guild.categories, name=name)
     if not cat:
@@ -264,7 +278,9 @@ async def envoyer_rappel_poste(guild: discord.Guild, manuel: bool = False):
     salons = get_salons_va(guild)
     for salon in salons:
         try:
-            await salon.send(embed=embed)
+            msg = await salon.send(embed=embed)
+            if DELAI_SUPPRESSION_POST > 0:
+                bot.loop.create_task(supprimer_message_apres(msg, DELAI_SUPPRESSION_POST))
             await asyncio.sleep(0.4)
         except discord.Forbidden:
             pass
@@ -300,7 +316,9 @@ async def envoyer_call_formation(guild: discord.Guild, vocal_id, message_formati
 
     for salon in get_salons_va(guild):
         try:
-            await salon.send(content="@here", embed=embed)
+            msg = await salon.send(content="@here", embed=embed)
+            if DELAI_SUPPRESSION_CALL > 0:
+                bot.loop.create_task(supprimer_message_apres(msg, DELAI_SUPPRESSION_CALL))
             await asyncio.sleep(0.4)
         except discord.Forbidden:
             pass
@@ -369,7 +387,6 @@ async def reparer_permissions(guild: discord.Guild):
             await set_perm_if_needed(salon, r, view_channel=True, send_messages=True, read_message_history=True)
         await set_perm_if_needed(salon, guild.me, view_channel=True, send_messages=True, manage_channels=True, manage_permissions=True)
 
-        # Retire toute permission "Voir le salon" donnée par erreur à un rôle (hors staff/bot)
         for target, overwrite in list(salon.overwrites.items()):
             if isinstance(target, discord.Role):
                 if target in roles_staff or target == guild.me.top_role:
@@ -388,6 +405,8 @@ async def reparer_permissions(guild: discord.Guild):
 @bot.event
 async def on_ready():
     log.info(f"✅ Bot connecté en tant que {bot.user} (ID: {bot.user.id})")
+    log.info(f"⏰ Heures de poste : {', '.join(f'{h:02d}:{m:02d}' for h, m in HEURES_POST)}")
+    log.info(f"🧹 Suppression auto : post={DELAI_SUPPRESSION_POST}s, call={DELAI_SUPPRESSION_CALL}s")
     if not rappel_quotidien.is_running():
         rappel_quotidien.start()
     if not verifier_calls_planifies.is_running():
@@ -399,7 +418,6 @@ async def on_member_join(member: discord.Member):
     guild = member.guild
     role_non_verifie = await get_or_create_role(guild, NOM_ROLE_NON_VERIFIE)
 
-    # Sécurité : retire tout rôle VA déjà donné (ex: via Onboarding / rôle par défaut)
     roles_va_objets = get_roles_par_noms(guild, ROLES_VA)
     a_retirer = [r for r in roles_va_objets if r in member.roles]
     if a_retirer:
@@ -499,11 +517,7 @@ async def on_message(message: discord.Message):
                 "**Tu rejoins officiellement le statut de candidat. "
                 "Ton salon privé vient d'être débloqué.**"
             )
-            await asyncio.sleep(8)
-            try:
-                await confirmation.delete()
-            except discord.NotFound:
-                pass
+            bot.loop.create_task(supprimer_message_apres(confirmation, 8))
 
     await bot.process_commands(message)
 
@@ -579,13 +593,13 @@ async def promouvoir(ctx, membre: discord.Member, *, nouveau_role: str):
 @commands.has_permissions(administrator=True)
 async def rappel_post(ctx):
     nb = await envoyer_rappel_poste(ctx.guild, manuel=True)
-    await ctx.send(f"# ✅ **RAPPEL ENVOYÉ**\n\n**Dans `{nb}` salon(s) VA.**")
+    await ctx.send(f"# ✅ **RAPPEL ENVOYÉ**\n\n**Dans `{nb}` salon(s) VA.**\n*(Suppression auto dans {DELAI_SUPPRESSION_POST}s)*")
 
 
 @bot.command(name="heures-post")
 async def heures_post(ctx):
     heures = ", ".join(f"`{h:02d}:{m:02d}`" for h, m in HEURES_POST)
-    await ctx.send(f"# ⏰ **HEURES DE PUBLICATION**\n\n{heures}")
+    await ctx.send(f"# ⏰ **HEURES DE PUBLICATION**\n\n{heures}\n*(Suppression auto dans {DELAI_SUPPRESSION_POST}s)*")
 
 
 @bot.command(name="call-formation")
@@ -598,7 +612,7 @@ async def call_formation(ctx, *, contenu: str = ""):
         return
     message = message or "Session d'accompagnement et de suivi"
     await envoyer_call_formation(ctx.guild, vocal.id, message)
-    await ctx.send("# ✅ **CALL DE FORMATION ENVOYÉ**")
+    await ctx.send(f"# ✅ **CALL DE FORMATION ENVOYÉ**\n\n*(Suppression auto dans {DELAI_SUPPRESSION_CALL}s)*")
 
 
 @bot.command(name="planifier-call")
