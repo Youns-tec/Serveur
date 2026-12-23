@@ -11,7 +11,6 @@ import discord
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
-# Charge un .env en local s'il existe (ne plantera pas sur Deplexo s'il est absent)
 load_dotenv()
 
 logging.basicConfig(
@@ -41,8 +40,7 @@ FORMAT_SALON_VA = os.getenv("FORMAT_SALON_VA", "╰🟡・{pseudo}")
 NOM_SALON_ACCUEIL = os.getenv("NOM_SALON_ACCUEIL", "accueil-verification")
 NOM_SALON_VOC_FORMATION = os.getenv("NOM_SALON_VOC_FORMATION", "formations")
 
-# Plusieurs heures de poste : "08:00,14:00,20:00"
-HEURES_POST_RAW = os.getenv("HEURES_POST", "08:00,14:00,20:00")
+HEURES_POST_RAW = os.getenv("HEURES_POST", "00:00,08:00,14:00,20:00")
 HEURES_POST = []
 for _h in HEURES_POST_RAW.split(","):
     _h = _h.strip()
@@ -53,12 +51,11 @@ for _h in HEURES_POST_RAW.split(","):
         except ValueError:
             pass
 if not HEURES_POST:
-    HEURES_POST = [(8, 0), (14, 0), (20, 0)]
+    HEURES_POST = [(0, 0), (8, 0), (14, 0), (20, 0)]
 
 TIMEZONE = ZoneInfo("Europe/Paris")
 PLANIFIER_FILE = Path(__file__).parent / "calls_planifies.json"
 
-# Format : "lundi 20:00 Formation hebdo|mercredi 18:00 Suivi"
 CALLS_HEBDO_ENV = os.getenv("CALLS_HEBDO", "")
 
 JOURS_FR = {
@@ -80,11 +77,10 @@ bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 
 # ---------- Persistance des calls planifiés ----------
 def parser_calls_hebdo_env():
-    """Lit CALLS_HEBDO et renvoie une liste de dicts."""
     resultat = []
     if not CALLS_HEBDO_ENV.strip():
         return resultat
-    idx = 10000  # IDs fixes pour les calls d'env, pour éviter les doublons
+    idx = 10000
     for bloc in CALLS_HEBDO_ENV.split("|"):
         bloc = bloc.strip()
         if not bloc:
@@ -106,7 +102,7 @@ def parser_calls_hebdo_env():
             "heure": f"{h:02d}:{m:02d}",
             "message": message,
             "vocal_id": None,
-            "guild_id": 0,  # 0 = tous les serveurs
+            "guild_id": 0,
             "source": "env"
         })
         idx += 1
@@ -125,7 +121,6 @@ def charger_planifications():
         except (json.JSONDecodeError, OSError):
             log.warning("Fichier calls_planifies.json illisible, réinitialisation.")
 
-    # Ajoute les calls hebdo définis dans l'environnement (persistants sur Deplexo)
     env_calls = parser_calls_hebdo_env()
     existants = {(c.get("jour"), c.get("heure"), c.get("message")) for c in data["recurrents"]}
     for c in env_calls:
@@ -151,7 +146,7 @@ def get_roles_par_noms(guild: discord.Guild, noms):
 async def get_or_create_role(guild: discord.Guild, name: str):
     role = discord.utils.get(guild.roles, name=name)
     if not role:
-        role = await guild.create_role(name=name, reason="Création auto par le bot")
+        role = await guild.create_role(name=name, reason="Création automatique par le bot")
         log.info(f"Rôle créé : {name}")
     return role
 
@@ -182,7 +177,7 @@ async def get_or_create_category(guild: discord.Guild, name: str):
             ),
         }
         cat = await guild.create_category(
-            name=name, overwrites=overwrites, reason="Création auto par le bot"
+            name=name, overwrites=overwrites, reason="Création automatique par le bot"
         )
         log.info(f"Catégorie créée : {name}")
     else:
@@ -209,8 +204,8 @@ async def get_or_create_accueil(guild: discord.Guild, role_non_verifie: discord.
         }
         salon = await guild.create_text_channel(
             name=NOM_SALON_ACCUEIL, overwrites=overwrites,
-            topic="Regarde la vidéo et tape le code secret ici.",
-            reason="Création auto par le bot",
+            topic="Bienvenue ! Regardez la vidéo explicative puis entrez le code secret.",
+            reason="Création automatique par le bot",
         )
         log.info(f"Salon d'accueil créé : #{NOM_SALON_ACCUEIL}")
     return salon
@@ -222,7 +217,6 @@ def get_salons_va(guild: discord.Guild):
 
 
 def nettoyer_texte(texte: str) -> str:
-    """Enlève les guillemets accidentels autour du message."""
     texte = texte.strip()
     if len(texte) >= 2 and texte[0] == texte[-1] and texte[0] in ('"', "'"):
         texte = texte[1:-1].strip()
@@ -239,6 +233,46 @@ def resoudre_vocal(guild: discord.Guild, contenu: str):
     return vocal, nettoyer_texte(reste)
 
 
+# ---------- Envoi des messages (GRAS & BIEN VISIBLES) ----------
+async def envoyer_bienvenue_accueil(salon: discord.TextChannel, member: discord.Member):
+    embed = discord.Embed(
+        description=(
+            f"# ✨ **BIENVENUE DANS LA COMMUNAUTÉ !**\n\n"
+            f"**Bonjour {member.mention} et ravi de t'accueillir parmi nous !** 🌟\n\n"
+            "**Pour accéder à l'ensemble du serveur et à ton espace personnel :**\n"
+            "**1️⃣ Regarde la vidéo explicative ci-dessus.**\n"
+            "**2️⃣ Saisis le code secret dans ce salon.**\n\n"
+            "**Dès que le code sera validé, ton aventure commencera officiellement !**"
+        ),
+        color=discord.Color.from_rgb(255, 200, 60),
+    )
+    embed.set_footer(text="L'équipe Corpo • À très vite !")
+    await salon.send(embed=embed)
+
+
+async def envoyer_rappel_poste(guild: discord.Guild, manuel: bool = False):
+    embed = discord.Embed(
+        description=(
+            "# 🏆 **CHAMPION C'EST L'HEURE DE POSTER !**\n\n"
+            "**Salut Champion !** ☀️\n\n"
+            "**C'est le moment idéal pour partager ton contenu du jour dans ton salon privé.** "
+            "**La régularité est la clé de la réussite, et chaque publication compte.**\n\n"
+            "**💛 Merci pour ton sérieux et ton implication au quotidien. Lâche rien !**"
+        ),
+        color=discord.Color.from_rgb(255, 170, 0),
+    )
+    embed.set_footer(text="L'équipe Corpo • Bonne journée de travail, Champion !")
+
+    salons = get_salons_va(guild)
+    for salon in salons:
+        try:
+            await salon.send(embed=embed)
+            await asyncio.sleep(0.4)
+        except discord.Forbidden:
+            pass
+    return len(salons)
+
+
 async def envoyer_call_formation(guild: discord.Guild, vocal_id, message_formation: str):
     vocal = guild.get_channel(vocal_id) if vocal_id else None
     if not isinstance(vocal, discord.VoiceChannel):
@@ -249,22 +283,28 @@ async def envoyer_call_formation(guild: discord.Guild, vocal_id, message_formati
     lien = vocal.mention
     try:
         invite = await vocal.create_invite(
-            max_age=3600, max_uses=0, reason="Call de formation"
+            max_age=3600, max_uses=0, reason="Session de formation"
         )
         lien = invite.url
     except (discord.Forbidden, discord.HTTPException):
         pass
 
     embed = discord.Embed(
-        title="🔔 CALL DE FORMATION EN COURS",
-        description=f"{message_formation}\n\n👉 **Rejoindre l'appel :** {lien}",
-        color=discord.Color.red(),
+        description=(
+            "# 🎓 **SESSION DE FORMATION EN DIRECT !**\n\n"
+            "**Bonjour à toutes et à tous !**\n\n"
+            "**Une session de formation encadrée commence dès maintenant.**\n\n"
+            f"**📌 Au programme :** **{message_formation}**\n\n"
+            f"**👉 Rejoignez l'appel vocal :** **{lien}**\n\n"
+            "**Votre présence et votre participation font toute la différence. À tout de suite en vocal !**"
+        ),
+        color=discord.Color.from_rgb(220, 60, 60),
     )
-    embed.set_footer(text="Envoyé automatiquement par le bot")
+    embed.set_footer(text="Équipe Formation • Corpo")
 
     for salon in get_salons_va(guild):
         try:
-            await salon.send(content="@here", embed=embed)
+            await salon.send(content="**@here**", embed=embed)
             await asyncio.sleep(0.4)
         except discord.Forbidden:
             pass
@@ -293,9 +333,7 @@ async def on_member_join(member: discord.Member):
     salon_accueil = discord.utils.get(member.guild.text_channels, name=NOM_SALON_ACCUEIL)
     if salon_accueil:
         try:
-            await salon_accueil.send(
-                f"👋 Bienvenue {member.mention} ! Regarde la vidéo et tape le code secret ici pour devenir candidat."
-            )
+            await envoyer_bienvenue_accueil(salon_accueil, member)
         except discord.Forbidden:
             pass
 
@@ -351,20 +389,34 @@ async def on_message(message: discord.Message):
                 salon_existant = await guild.create_text_channel(
                     name=nom_salon, category=categorie, overwrites=overwrites
                 )
-                await salon_existant.send(
-                    f"🎉 Bienvenue {member.mention} ! Tu es maintenant **candidat**. Voici ton salon privé de VA."
+                embed_salon = discord.Embed(
+                    description=(
+                        f"# 🌟 **TON ESPACE PRIVÉ EST PRÊT !**\n\n"
+                        f"**Bienvenue {member.mention} dans ton salon personnel !**\n\n"
+                        "**C'est ici que tu pourras travailler sereinement, partager tes contenus "
+                        "et suivre ta progression au quotidien.**\n\n"
+                        "**Si tu as la moindre question, ton équipe d'encadrement reste à ta disposition. "
+                        "Bon courage et belle réussite parmi nous !**"
+                    ),
+                    color=discord.Color.from_rgb(255, 200, 60),
                 )
+                embed_salon.set_footer(text="L'équipe Corpo • On croit en toi !")
+                await salon_existant.send(embed=embed_salon)
             else:
                 await salon_existant.set_permissions(
                     member, view_channel=True, send_messages=True,
                     attach_files=True, read_message_history=True,
                 )
-                await salon_existant.send(f"✅ {member.mention} a débloqué son accès (candidat).")
+                await salon_existant.send(
+                    f"# ✅ **BON RETOUR {member.mention} !**\n\n**Ton accès à ton salon privé a été rétabli. Bon travail !**"
+                )
 
             confirmation = await message.channel.send(
-                f"✅ {member.mention}, code validé ! Tu es maintenant **candidat** et tu as accès à ton salon privé."
+                f"# ✅ **CODE VALIDÉ !**\n\n**Bravo {member.mention} !** 🎉\n"
+                "**Tu rejoins officiellement le statut de candidat. "
+                "Ton salon privé vient d'être débloqué, tu peux maintenant découvrir l'ensemble du serveur.**"
             )
-            await asyncio.sleep(5)
+            await asyncio.sleep(8)
             try:
                 await confirmation.delete()
             except discord.NotFound:
@@ -373,31 +425,31 @@ async def on_message(message: discord.Message):
     await bot.process_commands(message)
 
 
-# ---------- Gestion propre des erreurs de commandes ----------
+# ---------- Gestion propre des erreurs ----------
 @bot.event
 async def on_command_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
-        await ctx.send("❌ Tu n'as pas la permission d'utiliser cette commande.")
+        await ctx.send("# ❌ **PERMISSION REFUSÉE**\n\n**Tu n'as pas les permissions nécessaires pour cette commande.**")
     elif isinstance(error, commands.MemberNotFound):
-        await ctx.send("❌ Membre introuvable. Mentionne-le correctement (ex: `@Pseudo`).")
+        await ctx.send("# ❌ **MEMBRE INTROUVABLE**\n\n**Vérifie la mention (ex: @Pseudo).**")
     elif isinstance(error, commands.UnexpectedQuoteError):
-        await ctx.send("❌ N'utilise pas de guillemets `\"` dans tes messages. Écris le texte directement.")
+        await ctx.send("# ❌ **GUILLEMETS INTERDITS**\n\n**N'utilise pas de guillemets `\"`. Écris le texte directement.**")
     elif isinstance(error, commands.CommandInvokeError):
         log.exception("Erreur dans une commande", exc_info=error.original)
-        await ctx.send(f"⚠️ Une erreur est survenue : `{error.original}`")
+        await ctx.send(f"# ⚠️ **ERREUR**\n\n**Une erreur est survenue : `{error.original}`**")
     elif isinstance(error, commands.CommandNotFound):
         return
     else:
         log.exception("Erreur de commande", exc_info=error)
 
 
-# ---------- Commande !setup ----------
+# ---------- Commandes ----------
 @bot.command(name="setup")
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
 async def setup(ctx):
     guild = ctx.guild
-    await ctx.send("⏳ Configuration en cours, merci de patienter...")
+    await ctx.send("# ⏳ **CONFIGURATION EN COURS...**\n\n**Merci de patienter quelques instants.**")
 
     role_non_verifie = await get_or_create_role(guild, NOM_ROLE_NON_VERIFIE)
     await get_or_create_role(guild, NOM_ROLE_CANDIDAT)
@@ -437,48 +489,43 @@ async def setup(ctx):
             await set_perm_if_needed(channel, r, view_channel=True)
 
     await ctx.send(
-        f"✅ **Setup terminé !**\n"
-        f"- Rôle d'accueil : `{NOM_ROLE_NON_VERIFIE}`\n"
-        f"- Rôle après code : `{NOM_ROLE_CANDIDAT}`\n"
-        f"- Rôles VA autorisés : {', '.join(f'`{r.name}`' for r in roles_va) or 'aucun'}\n"
-        f"- Catégorie VA : `{NOM_CATEGORIE_VA}`\n"
-        f"- Salon d'accueil : {salon_accueil.mention}\n"
-        f"💡 Utilise `!lien-accueil` pour générer un lien direct vers ce salon."
+        f"# ✅ **CONFIGURATION TERMINÉE !**\n\n"
+        f"**- Rôle d'accueil : `{NOM_ROLE_NON_VERIFIE}`**\n"
+        f"**- Rôle après validation : `{NOM_ROLE_CANDIDAT}`**\n"
+        f"**- Rôles VA autorisés : {', '.join(f'`{r.name}`' for r in roles_va) or 'aucun'}**\n"
+        f"**- Catégorie VA : `{NOM_CATEGORIE_VA}`**\n"
+        f"**- Salon d'accueil : {salon_accueil.mention}**\n\n"
+        f"**💡 Utilise `!lien-accueil` pour générer un lien d'invitation direct vers ce salon.**"
     )
 
 
-# ---------- Commande !lien-accueil ----------
 @bot.command(name="lien-accueil")
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
 async def lien_accueil(ctx):
     salon = discord.utils.get(ctx.guild.text_channels, name=NOM_SALON_ACCUEIL)
     if not salon:
-        await ctx.send(f"❌ Le salon `{NOM_SALON_ACCUEIL}` est introuvable. Lance `!setup` d'abord.")
+        await ctx.send(f"# ❌ **SALON INTROUVABLE**\n\n**Le salon `{NOM_SALON_ACCUEIL}` n'existe pas. Lance `!setup` d'abord.**")
         return
-
     try:
         invite = await salon.create_invite(
             max_age=0, max_uses=0, unique=True,
             reason="Lien d'accueil généré par le bot"
         )
-        await ctx.send(
-            f"✅ Lien d'invitation direct vers {salon.mention} :\n**{invite.url}**"
-        )
+        await ctx.send(f"# 🔗 **LIEN D'INVITATION DIRECT**\n\n**Vers {salon.mention} :**\n**{invite.url}**")
     except discord.Forbidden:
-        await ctx.send("❌ Le bot n'a pas la permission **Créer une invitation**.")
+        await ctx.send("# ❌ **PERMISSION MANQUANTE**\n\n**Le bot n'a pas la permission Créer une invitation.**")
     except discord.HTTPException as e:
-        await ctx.send(f"❌ Impossible de créer l'invitation : `{e}`")
+        await ctx.send(f"# ❌ **ERREUR**\n\n**Impossible de créer l'invitation : `{e}`**")
 
 
-# ---------- Commande de promotion ----------
 @bot.command(name="promouvoir")
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
 async def promouvoir(ctx, membre: discord.Member, *, nouveau_role: str):
     role_cible = discord.utils.get(ctx.guild.roles, name=nouveau_role.strip())
     if not role_cible:
-        await ctx.send(f"❌ Le rôle `{nouveau_role}` n'existe pas. Rôles valides : {', '.join(ROLES_VA)}")
+        await ctx.send(f"# ❌ **RÔLE INTROUVABLE**\n\n**Le rôle `{nouveau_role}` n'existe pas. Rôles valides : {', '.join(ROLES_VA)}**")
         return
 
     roles_va_objets = get_roles_par_noms(ctx.guild, ROLES_VA)
@@ -490,27 +537,164 @@ async def promouvoir(ctx, membre: discord.Member, *, nouveau_role: str):
         await membre.add_roles(role_cible, reason="Promotion VA")
 
     await ctx.send(
-        f"✅ {membre.mention} a été promu au rôle **{role_cible.name}** !"
+        f"# 🎉 **PROMOTION VALIDÉE !**\n\n"
+        f"**Félicitations {membre.mention} !**\n"
+        f"**Tu passes officiellement au grade `{role_cible.name}`.**\n\n"
+        "**Merci pour ton travail et ta régularité, continues comme ça !**"
     )
 
 
-# ---------- Rappels automatiques ----------
+@bot.command(name="rappel-post")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def rappel_post(ctx):
+    nb = await envoyer_rappel_poste(ctx.guild, manuel=True)
+    await ctx.send(f"# ✅ **RAPPEL ENVOYÉ**\n\n**Message transmis avec succès dans `{nb}` salon(s) VA.**")
+
+
+@bot.command(name="heures-post")
+async def heures_post(ctx):
+    heures = ", ".join(f"`{h:02d}:{m:02d}`" for h, m in HEURES_POST)
+    await ctx.send(f"# ⏰ **HEURES DE PUBLICATION**\n\n**Horaires configurés :** {heures}")
+
+
+@bot.command(name="call-formation")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def call_formation(ctx, *, contenu: str = ""):
+    vocal, message = resoudre_vocal(ctx.guild, contenu)
+    if vocal is None:
+        await ctx.send(f"# ❌ **VOCAL INTROUVABLE**\n\n**Aucun salon vocal nommé `{NOM_SALON_VOC_FORMATION}` trouvé.**")
+        return
+    message = message or "Session d'accompagnement et de suivi"
+    await envoyer_call_formation(ctx.guild, vocal.id, message)
+    await ctx.send("# ✅ **CALL DE FORMATION ENVOYÉ**\n\n**Notification transmise dans tous les salons VA avec le lien d'appel.**")
+
+
+@bot.command(name="planifier-call")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def planifier_call(ctx, date: str, heure: str, *, contenu: str = ""):
+    try:
+        dt = datetime.datetime.strptime(f"{date} {heure}", "%d/%m/%Y %H:%M").replace(tzinfo=TIMEZONE)
+    except ValueError:
+        await ctx.send("# ❌ **FORMAT INVALIDE**\n\n**Utilise : `!planifier-call JJ/MM/AAAA HH:MM message`**")
+        return
+    if dt <= datetime.datetime.now(TIMEZONE):
+        await ctx.send("# ❌ **DATE DÉPASSÉE**\n\n**Cette date est déjà passée.**")
+        return
+    vocal, message = resoudre_vocal(ctx.guild, contenu)
+    if vocal is None:
+        await ctx.send(f"# ❌ **VOCAL INTROUVABLE**\n\n**Aucun salon vocal `{NOM_SALON_VOC_FORMATION}`.**")
+        return
+    message = message or "Session d'accompagnement et de suivi"
+    data = charger_planifications()
+    cid = data["next_id"]
+    data["next_id"] += 1
+    data["prochains"].append({
+        "id": cid, "date": dt.strftime("%Y-%m-%d %H:%M"),
+        "message": message, "vocal_id": vocal.id, "guild_id": ctx.guild.id,
+    })
+    sauvegarder_planifications(data)
+    await ctx.send(f"# 📅 **SESSION PLANIFIÉE**\n\n**Session `#{cid}` programmée pour le `{dt.strftime('%d/%m/%Y à %H:%M')}`.**")
+
+
+@bot.command(name="planifier-call-hebdo")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def planifier_call_hebdo(ctx, jour: str, heure: str, *, contenu: str = ""):
+    jour_key = jour.lower().strip()
+    if jour_key not in JOURS_FR:
+        await ctx.send("# ❌ **JOUR INVALIDE**\n\n**Utilise : lundi, mardi, mercredi, jeudi, vendredi, samedi ou dimanche.**")
+        return
+    try:
+        h, m = map(int, heure.split(":"))
+        datetime.time(h, m)
+    except ValueError:
+        await ctx.send("# ❌ **HEURE INVALIDE**\n\n**Format attendu : `HH:MM` (ex: `20:00`).**")
+        return
+    vocal, message = resoudre_vocal(ctx.guild, contenu)
+    if vocal is None:
+        await ctx.send(f"# ❌ **VOCAL INTROUVABLE**\n\n**Aucun salon vocal `{NOM_SALON_VOC_FORMATION}`.**")
+        return
+    message = message or "Session d'accompagnement et de suivi"
+    data = charger_planifications()
+    cid = data["next_id"]
+    data["next_id"] += 1
+    data["recurrents"].append({
+        "id": cid, "jour": JOURS_FR[jour_key], "heure": f"{h:02d}:{m:02d}",
+        "message": message, "vocal_id": vocal.id, "guild_id": ctx.guild.id,
+    })
+    sauvegarder_planifications(data)
+    await ctx.send(
+        f"# 🔁 **SESSION HEBDOMADAIRE PLANIFIÉE**\n\n"
+        f"**Session `#{cid}` programmée chaque `{jour_key}` à `{h:02d}:{m:02d}`.**\n\n"
+        f"**💡 Pense à l'ajouter dans la variable `CALLS_HEBDO` pour la conserver après un redéploiement.**"
+    )
+
+
+@bot.command(name="liste-calls")
+async def liste_calls(ctx):
+    data = charger_planifications()
+    embeds = []
+    if data["prochains"]:
+        desc = [f"**`#{c['id']}` — {c['date']} — {c['message']}**" for c in sorted(data["prochains"], key=lambda x: x["date"])]
+        embeds.append(discord.Embed(title="📅 **SESSIONS PONCTUELLES**", description="\n".join(desc), color=discord.Color.blue()))
+    if data["recurrents"]:
+        jours_inv = {v: k for k, v in JOURS_FR.items() if len(k) > 3}
+        desc = [f"**`#{c['id']}` — chaque {jours_inv.get(c['jour'])} à {c['heure']} — {c['message']}**" for c in data["recurrents"]]
+        embeds.append(discord.Embed(title="🔁 **SESSIONS HEBDOMADAIRES**", description="\n".join(desc), color=discord.Color.purple()))
+    if not embeds:
+        await ctx.send("# ℹ️ **AUCUNE SESSION PLANIFIÉE**\n\n**Aucun call n'est programmé pour le moment.**")
+        return
+    for e in embeds:
+        await ctx.send(embed=e)
+
+
+@bot.command(name="annuler-call")
+@commands.guild_only()
+@commands.has_permissions(administrator=True)
+async def annuler_call(ctx, call_id: int):
+    data = charger_planifications()
+    for section in ("prochains", "recurrents"):
+        for c in list(data[section]):
+            if c["id"] == call_id:
+                data[section].remove(c)
+                sauvegarder_planifications(data)
+                await ctx.send(f"# ✅ **SESSION ANNULÉE**\n\n**La session `#{call_id}` a bien été supprimée.**")
+                return
+    await ctx.send(f"# ❌ **SESSION INTROUVABLE**\n\n**Aucune session avec l'ID `#{call_id}`.**")
+
+
+@bot.command(name="aide")
+async def aide(ctx):
+    embed = discord.Embed(
+        description=(
+            "# 📖 **GUIDE DES COMMANDES**\n\n"
+            "**`!setup` — Configure le serveur (admin)**\n"
+            "**`!lien-accueil` — Lien direct vers le salon d'accueil (admin)**\n"
+            "**`!rappel-post` — Rappel immédiat de publication (admin)**\n"
+            "**`!call-formation message` — Lancer un call de formation (admin)**\n"
+            "**`!planifier-call JJ/MM/AAAA HH:MM message` — Session ponctuelle (admin)**\n"
+            "**`!planifier-call-hebdo lundi HH:MM message` — Session hebdomadaire (admin)**\n"
+            "**`!liste-calls` — Voir toutes les sessions planifiées**\n"
+            "**`!annuler-call ID` — Annuler une session (admin)**\n"
+            "**`!promouvoir @membre rôle` — Promouvoir un VA (admin)**\n"
+            "**`!heures-post` — Afficher les heures de publication**"
+        ),
+        color=discord.Color.from_rgb(255, 200, 60)
+    )
+    embed.set_footer(text="L'équipe Corpo • Toujours là pour vous accompagner")
+    await ctx.send(embed=embed)
+
+
+# ---------- Tâches automatiques ----------
 @tasks.loop(minutes=1)
 async def rappel_quotidien():
     now = datetime.datetime.now(TIMEZONE)
     if (now.hour, now.minute) in HEURES_POST:
         for guild in bot.guilds:
-            embed = discord.Embed(
-                title="⏰ C'est l'heure de poster !",
-                description="N'oubliez pas de publier votre contenu du jour dans votre salon.",
-                color=discord.Color.blue(),
-            )
-            for salon in get_salons_va(guild):
-                try:
-                    await salon.send(embed=embed)
-                    await asyncio.sleep(0.4)
-                except discord.Forbidden:
-                    pass
+            await envoyer_rappel_poste(guild)
 
 
 @tasks.loop(minutes=1)
@@ -519,7 +703,6 @@ async def verifier_calls_planifies():
     data = charger_planifications()
     modifie = False
 
-    # Calls ponctuels
     for call in list(data["prochains"]):
         try:
             dt = datetime.datetime.strptime(call["date"], "%Y-%m-%d %H:%M").replace(tzinfo=TIMEZONE)
@@ -535,7 +718,6 @@ async def verifier_calls_planifies():
             data["prochains"].remove(call)
             modifie = True
 
-    # Calls hebdomadaires
     for call in data["recurrents"]:
         if now.weekday() == call.get("jour"):
             try:
@@ -552,158 +734,5 @@ async def verifier_calls_planifies():
         sauvegarder_planifications(data)
 
 
-# ---------- Commandes manuelles ----------
-@bot.command(name="call-formation")
-@commands.guild_only()
-@commands.has_permissions(administrator=True)
-async def call_formation(ctx, *, contenu: str = ""):
-    vocal, message = resoudre_vocal(ctx.guild, contenu)
-    if vocal is None:
-        await ctx.send(f"❌ Aucun salon vocal nommé `{NOM_SALON_VOC_FORMATION}` trouvé.")
-        return
-    message = message or "La session de formation commence !"
-    await envoyer_call_formation(ctx.guild, vocal.id, message)
-    await ctx.send("✅ Notification envoyée dans tous les salons VA avec le lien de l'appel.")
-
-
-@bot.command(name="rappel-post")
-@commands.guild_only()
-@commands.has_permissions(administrator=True)
-async def rappel_post(ctx):
-    salons = get_salons_va(ctx.guild)
-    embed = discord.Embed(
-        title="⏰ Rappel : Il est l'heure de poster !",
-        description="Merci de publier votre contenu dans votre salon privé.",
-        color=discord.Color.green(),
-    )
-    for salon in salons:
-        try:
-            await salon.send(embed=embed)
-            await asyncio.sleep(0.4)
-        except discord.Forbidden:
-            pass
-    await ctx.send(f"✅ Rappel envoyé dans {len(salons)} salons.")
-
-
-@bot.command(name="heures-post")
-async def heures_post(ctx):
-    heures = ", ".join(f"`{h:02d}:{m:02d}`" for h, m in HEURES_POST)
-    await ctx.send(f"⏰ Heures de poste configurées : {heures}")
-
-
-@bot.command(name="planifier-call")
-@commands.guild_only()
-@commands.has_permissions(administrator=True)
-async def planifier_call(ctx, date: str, heure: str, *, contenu: str = ""):
-    try:
-        dt = datetime.datetime.strptime(f"{date} {heure}", "%d/%m/%Y %H:%M").replace(tzinfo=TIMEZONE)
-    except ValueError:
-        await ctx.send("❌ Format invalide. Utilise : `!planifier-call JJ/MM/AAAA HH:MM message`")
-        return
-    if dt <= datetime.datetime.now(TIMEZONE):
-        await ctx.send("❌ Cette date est déjà passée.")
-        return
-    vocal, message = resoudre_vocal(ctx.guild, contenu)
-    if vocal is None:
-        await ctx.send(f"❌ Aucun salon vocal `{NOM_SALON_VOC_FORMATION}`.")
-        return
-    message = message or "La session de formation commence !"
-    data = charger_planifications()
-    cid = data["next_id"]
-    data["next_id"] += 1
-    data["prochains"].append({
-        "id": cid, "date": dt.strftime("%Y-%m-%d %H:%M"),
-        "message": message, "vocal_id": vocal.id, "guild_id": ctx.guild.id,
-    })
-    sauvegarder_planifications(data)
-    await ctx.send(f"✅ Call planifié **#{cid}** pour le **{dt.strftime('%d/%m/%Y à %H:%M')}**")
-
-
-@bot.command(name="planifier-call-hebdo")
-@commands.guild_only()
-@commands.has_permissions(administrator=True)
-async def planifier_call_hebdo(ctx, jour: str, heure: str, *, contenu: str = ""):
-    jour_key = jour.lower().strip()
-    if jour_key not in JOURS_FR:
-        await ctx.send("❌ Jour invalide (lundi, mardi, ...).")
-        return
-    try:
-        h, m = map(int, heure.split(":"))
-        datetime.time(h, m)
-    except ValueError:
-        await ctx.send("❌ Heure invalide (HH:MM).")
-        return
-    vocal, message = resoudre_vocal(ctx.guild, contenu)
-    if vocal is None:
-        await ctx.send(f"❌ Aucun salon vocal `{NOM_SALON_VOC_FORMATION}`.")
-        return
-    message = message or "La session de formation commence !"
-    data = charger_planifications()
-    cid = data["next_id"]
-    data["next_id"] += 1
-    data["recurrents"].append({
-        "id": cid, "jour": JOURS_FR[jour_key], "heure": f"{h:02d}:{m:02d}",
-        "message": message, "vocal_id": vocal.id, "guild_id": ctx.guild.id,
-    })
-    sauvegarder_planifications(data)
-    await ctx.send(f"✅ Call hebdo **#{cid}** chaque **{jour_key}** à **{h:02d}:{m:02d}**\n"
-                   f"💡 Pour qu'il survive à un redémarrage Deplexo, ajoute-le aussi dans la variable `CALLS_HEBDO`.")
-
-
-@bot.command(name="liste-calls")
-async def liste_calls(ctx):
-    data = charger_planifications()
-    embeds = []
-    if data["prochains"]:
-        desc = [f"`#{c['id']}` — **{c['date']}** — *{c['message']}*" for c in sorted(data["prochains"], key=lambda x: x["date"])]
-        embeds.append(discord.Embed(title="📅 Calls ponctuels", description="\n".join(desc), color=discord.Color.blue()))
-    if data["recurrents"]:
-        jours_inv = {v: k for k, v in JOURS_FR.items() if len(k) > 3}
-        desc = [f"`#{c['id']}` — chaque **{jours_inv.get(c['jour'])}** à **{c['heure']}** — *{c['message']}*" for c in data["recurrents"]]
-        embeds.append(discord.Embed(title="🔁 Calls hebdo", description="\n".join(desc), color=discord.Color.purple()))
-    if not embeds:
-        await ctx.send("ℹ️ Aucun call planifié.")
-        return
-    for e in embeds:
-        await ctx.send(embed=e)
-
-
-@bot.command(name="annuler-call")
-@commands.guild_only()
-@commands.has_permissions(administrator=True)
-async def annuler_call(ctx, call_id: int):
-    data = charger_planifications()
-    for section in ("prochains", "recurrents"):
-        for c in list(data[section]):
-            if c["id"] == call_id:
-                data[section].remove(c)
-                sauvegarder_planifications(data)
-                await ctx.send(f"✅ Call **#{call_id}** annulé.")
-                return
-    await ctx.send(f"❌ Aucun call avec l'ID **#{call_id}**.")
-
-
-@bot.command(name="aide")
-async def aide(ctx):
-    embed = discord.Embed(
-        title="📖 Commandes du bot Corpo",
-        description=(
-            "`!setup` — Configure le serveur (admin)\n"
-            "`!lien-accueil` — Lien direct vers le salon d'accueil (admin)\n"
-            "`!rappel-post` — Rappel immédiat de poste (admin)\n"
-            "`!call-formation message` — Call immédiat avec lien vocal (admin)\n"
-            "`!planifier-call JJ/MM/AAAA HH:MM message` — Call ponctuel (admin)\n"
-            "`!planifier-call-hebdo lundi HH:MM message` — Call hebdo (admin)\n"
-            "`!liste-calls` — Voir les calls planifiés\n"
-            "`!annuler-call ID` — Annuler un call (admin)\n"
-            "`!promouvoir @membre rôle` — Promouvoir un VA (admin)\n"
-            "`!heures-post` — Voir les heures de poste"
-        ),
-        color=discord.Color.blurple()
-    )
-    await ctx.send(embed=embed)
-
-
-# ---------- Lancement ----------
 if __name__ == "__main__":
     bot.run(TOKEN)
