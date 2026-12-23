@@ -161,9 +161,9 @@ async def set_perm_if_needed(channel, target, **perms):
     if needs_update:
         try:
             await channel.set_permissions(target, **perms)
-            await asyncio.sleep(0.7)
+            await asyncio.sleep(0.6)
         except discord.Forbidden:
-            log.warning(f"Permission refusée sur {channel.name} pour {target}")
+            log.warning(f"❌ Permission refusée sur {channel.name} pour {target}")
 
 
 async def get_or_create_category(guild: discord.Guild, name: str):
@@ -179,17 +179,10 @@ async def get_or_create_category(guild: discord.Guild, name: str):
         cat = await guild.create_category(
             name=name, overwrites=overwrites, reason="Création automatique par le bot"
         )
-        log.info(f"Catégorie créée : {name}")
-    else:
-        await set_perm_if_needed(
-            cat, guild.me, view_channel=True, send_messages=True,
-            manage_channels=True, manage_permissions=True,
-            read_message_history=True,
-        )
     return cat
 
 
-async def get_or_create_accueil(guild: discord.Guild, role_non_verifie: discord.Role):
+async def get_or_create_accueil(guild: discord.Guild, role_non_verifie: discord.Role, roles_va, roles_staff):
     salon = discord.utils.get(guild.text_channels, name=NOM_SALON_ACCUEIL)
     if not salon:
         overwrites = {
@@ -202,12 +195,17 @@ async def get_or_create_accueil(guild: discord.Guild, role_non_verifie: discord.
                 manage_permissions=True, read_message_history=True,
             ),
         }
+        for r in roles_va:
+            overwrites[r] = discord.PermissionOverwrite(view_channel=False)
+        for r in roles_staff:
+            overwrites[r] = discord.PermissionOverwrite(
+                view_channel=True, send_messages=True, read_message_history=True
+            )
         salon = await guild.create_text_channel(
             name=NOM_SALON_ACCUEIL, overwrites=overwrites,
             topic="Bienvenue ! Regardez la vidéo explicative puis entrez le code secret.",
             reason="Création automatique par le bot",
         )
-        log.info(f"Salon d'accueil créé : #{NOM_SALON_ACCUEIL}")
     return salon
 
 
@@ -233,7 +231,7 @@ def resoudre_vocal(guild: discord.Guild, contenu: str):
     return vocal, nettoyer_texte(reste)
 
 
-# ---------- Envoi des messages (GRAS & BIEN VISIBLES) ----------
+# ---------- Messages ----------
 async def envoyer_bienvenue_accueil(salon: discord.TextChannel, member: discord.Member):
     embed = discord.Embed(
         description=(
@@ -282,9 +280,7 @@ async def envoyer_call_formation(guild: discord.Guild, vocal_id, message_formati
 
     lien = vocal.mention
     try:
-        invite = await vocal.create_invite(
-            max_age=3600, max_uses=0, reason="Session de formation"
-        )
+        invite = await vocal.create_invite(max_age=3600, max_uses=0, reason="Session de formation")
         lien = invite.url
     except (discord.Forbidden, discord.HTTPException):
         pass
@@ -304,18 +300,94 @@ async def envoyer_call_formation(guild: discord.Guild, vocal_id, message_formati
 
     for salon in get_salons_va(guild):
         try:
-            await salon.send(content="**@here**", embed=embed)
+            await salon.send(content="@here", embed=embed)
             await asyncio.sleep(0.4)
         except discord.Forbidden:
             pass
     return True
 
 
+# ---------- Réparation des permissions ----------
+async def reparer_permissions(guild: discord.Guild):
+    role_non_verifie = await get_or_create_role(guild, NOM_ROLE_NON_VERIFIE)
+    await get_or_create_role(guild, NOM_ROLE_CANDIDAT)
+
+    roles_va = get_roles_par_noms(guild, ROLES_VA)
+    roles_staff = get_roles_par_noms(guild, ROLES_STAFF)
+
+    ancienne_cat = discord.utils.get(guild.categories, name="Salons Privés VA")
+    if ancienne_cat and ancienne_cat.name != NOM_CATEGORIE_VA:
+        try:
+            await ancienne_cat.edit(name=NOM_CATEGORIE_VA)
+        except discord.Forbidden:
+            pass
+
+    cat_va = await get_or_create_category(guild, NOM_CATEGORIE_VA)
+
+    # 1) Catégorie VA : cachée pour tous sauf staff + bot
+    await set_perm_if_needed(cat_va, guild.default_role, view_channel=False)
+    await set_perm_if_needed(cat_va, role_non_verifie, view_channel=False)
+    for r in roles_va:
+        await set_perm_if_needed(cat_va, r, view_channel=False)
+    for r in roles_staff:
+        await set_perm_if_needed(cat_va, r, view_channel=True)
+    await set_perm_if_needed(cat_va, guild.me, view_channel=True, manage_channels=True, manage_permissions=True)
+
+    # 2) Salon d'accueil : seul Non-vérifié + staff + bot le voit
+    salon_accueil = await get_or_create_accueil(guild, role_non_verifie, roles_va, roles_staff)
+    await set_perm_if_needed(salon_accueil, guild.default_role, view_channel=False)
+    await set_perm_if_needed(salon_accueil, role_non_verifie, view_channel=True, send_messages=True, read_message_history=True)
+    for r in roles_va:
+        await set_perm_if_needed(salon_accueil, r, view_channel=False)
+    for r in roles_staff:
+        await set_perm_if_needed(salon_accueil, r, view_channel=True)
+    await set_perm_if_needed(salon_accueil, guild.me, view_channel=True, send_messages=True, manage_channels=True, manage_permissions=True)
+
+    # 3) Tous les autres salons hors catégorie VA
+    for channel in guild.channels:
+        if channel.id == salon_accueil.id:
+            continue
+        if isinstance(channel, discord.CategoryChannel) and channel.id == cat_va.id:
+            continue
+        if not isinstance(channel, discord.CategoryChannel) and getattr(channel, "category_id", None) == cat_va.id:
+            continue
+
+        await set_perm_if_needed(channel, guild.default_role, view_channel=False)
+        await set_perm_if_needed(channel, role_non_verifie, view_channel=False)
+        for r in roles_va:
+            await set_perm_if_needed(channel, r, view_channel=True)
+        for r in roles_staff:
+            await set_perm_if_needed(channel, r, view_channel=True)
+
+    # 4) Chaque salon VA : seul son membre + staff + bot le voit
+    for salon in cat_va.text_channels:
+        await set_perm_if_needed(salon, guild.default_role, view_channel=False)
+        await set_perm_if_needed(salon, role_non_verifie, view_channel=False)
+        for r in roles_va:
+            await set_perm_if_needed(salon, r, view_channel=False)
+        for r in roles_staff:
+            await set_perm_if_needed(salon, r, view_channel=True, send_messages=True, read_message_history=True)
+        await set_perm_if_needed(salon, guild.me, view_channel=True, send_messages=True, manage_channels=True, manage_permissions=True)
+
+        # Retire toute permission "Voir le salon" donnée par erreur à un rôle (hors staff/bot)
+        for target, overwrite in list(salon.overwrites.items()):
+            if isinstance(target, discord.Role):
+                if target in roles_staff or target == guild.me.top_role:
+                    continue
+                if overwrite.view_channel is True:
+                    try:
+                        await salon.set_permissions(target, view_channel=False)
+                        await asyncio.sleep(0.4)
+                    except discord.Forbidden:
+                        pass
+
+    return salon_accueil, cat_va, roles_va, roles_staff
+
+
 # ---------- Événements ----------
 @bot.event
 async def on_ready():
     log.info(f"✅ Bot connecté en tant que {bot.user} (ID: {bot.user.id})")
-    log.info(f"⏰ Heures de poste : {', '.join(f'{h:02d}:{m:02d}' for h, m in HEURES_POST)}")
     if not rappel_quotidien.is_running():
         rappel_quotidien.start()
     if not verifier_calls_planifies.is_running():
@@ -324,13 +396,25 @@ async def on_ready():
 
 @bot.event
 async def on_member_join(member: discord.Member):
-    role_non_verifie = discord.utils.get(member.guild.roles, name=NOM_ROLE_NON_VERIFIE)
-    if role_non_verifie:
+    guild = member.guild
+    role_non_verifie = await get_or_create_role(guild, NOM_ROLE_NON_VERIFIE)
+
+    # Sécurité : retire tout rôle VA déjà donné (ex: via Onboarding / rôle par défaut)
+    roles_va_objets = get_roles_par_noms(guild, ROLES_VA)
+    a_retirer = [r for r in roles_va_objets if r in member.roles]
+    if a_retirer:
+        try:
+            await member.remove_roles(*a_retirer, reason="Retrait des rôles VA avant vérification")
+        except discord.Forbidden:
+            pass
+
+    if role_non_verifie and role_non_verifie not in member.roles:
         try:
             await member.add_roles(role_non_verifie)
         except discord.Forbidden:
             pass
-    salon_accueil = discord.utils.get(member.guild.text_channels, name=NOM_SALON_ACCUEIL)
+
+    salon_accueil = discord.utils.get(guild.text_channels, name=NOM_SALON_ACCUEIL)
     if salon_accueil:
         try:
             await envoyer_bienvenue_accueil(salon_accueil, member)
@@ -347,8 +431,9 @@ async def on_message(message: discord.Message):
         if message.content.strip() == CODE_SECRET:
             guild = message.guild
             member = message.author
-            role_non_verifie = discord.utils.get(guild.roles, name=NOM_ROLE_NON_VERIFIE) or await get_or_create_role(guild, NOM_ROLE_NON_VERIFIE)
-            role_candidat = discord.utils.get(guild.roles, name=NOM_ROLE_CANDIDAT) or await get_or_create_role(guild, NOM_ROLE_CANDIDAT)
+
+            role_non_verifie = await get_or_create_role(guild, NOM_ROLE_NON_VERIFIE)
+            role_candidat = await get_or_create_role(guild, NOM_ROLE_CANDIDAT)
 
             if role_non_verifie in member.roles:
                 await member.remove_roles(role_non_verifie)
@@ -394,27 +479,25 @@ async def on_message(message: discord.Message):
                         f"# 🌟 **TON ESPACE PRIVÉ EST PRÊT !**\n\n"
                         f"**Bienvenue {member.mention} dans ton salon personnel !**\n\n"
                         "**C'est ici que tu pourras travailler sereinement, partager tes contenus "
-                        "et suivre ta progression au quotidien.**\n\n"
-                        "**Si tu as la moindre question, ton équipe d'encadrement reste à ta disposition. "
-                        "Bon courage et belle réussite parmi nous !**"
+                        "et suivre ta progression au quotidien.**"
                     ),
                     color=discord.Color.from_rgb(255, 200, 60),
                 )
-                embed_salon.set_footer(text="L'équipe Corpo • On croit en toi !")
                 await salon_existant.send(embed=embed_salon)
             else:
                 await salon_existant.set_permissions(
                     member, view_channel=True, send_messages=True,
                     attach_files=True, read_message_history=True,
                 )
-                await salon_existant.send(
-                    f"# ✅ **BON RETOUR {member.mention} !**\n\n**Ton accès à ton salon privé a été rétabli. Bon travail !**"
-                )
+                for r in roles_va:
+                    await set_perm_if_needed(salon_existant, r, view_channel=False)
+                for r in roles_staff:
+                    await set_perm_if_needed(salon_existant, r, view_channel=True, send_messages=True, read_message_history=True)
 
             confirmation = await message.channel.send(
                 f"# ✅ **CODE VALIDÉ !**\n\n**Bravo {member.mention} !** 🎉\n"
                 "**Tu rejoins officiellement le statut de candidat. "
-                "Ton salon privé vient d'être débloqué, tu peux maintenant découvrir l'ensemble du serveur.**"
+                "Ton salon privé vient d'être débloqué.**"
             )
             await asyncio.sleep(8)
             try:
@@ -425,77 +508,35 @@ async def on_message(message: discord.Message):
     await bot.process_commands(message)
 
 
-# ---------- Gestion propre des erreurs ----------
 @bot.event
 async def on_command_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
-        await ctx.send("# ❌ **PERMISSION REFUSÉE**\n\n**Tu n'as pas les permissions nécessaires pour cette commande.**")
+        await ctx.send("# ❌ **PERMISSION REFUSÉE**\n\n**Tu n'as pas les permissions nécessaires.**")
     elif isinstance(error, commands.MemberNotFound):
-        await ctx.send("# ❌ **MEMBRE INTROUVABLE**\n\n**Vérifie la mention (ex: @Pseudo).**")
+        await ctx.send("# ❌ **MEMBRE INTROUVABLE**\n\n**Vérifie la mention.**")
     elif isinstance(error, commands.UnexpectedQuoteError):
-        await ctx.send("# ❌ **GUILLEMETS INTERDITS**\n\n**N'utilise pas de guillemets `\"`. Écris le texte directement.**")
+        await ctx.send("# ❌ **GUILLEMETS INTERDITS**\n\n**N'utilise pas de guillemets.**")
     elif isinstance(error, commands.CommandInvokeError):
         log.exception("Erreur dans une commande", exc_info=error.original)
-        await ctx.send(f"# ⚠️ **ERREUR**\n\n**Une erreur est survenue : `{error.original}`**")
+        await ctx.send(f"# ⚠️ **ERREUR**\n\n**`{error.original}`**")
     elif isinstance(error, commands.CommandNotFound):
         return
-    else:
-        log.exception("Erreur de commande", exc_info=error)
 
 
 # ---------- Commandes ----------
 @bot.command(name="setup")
+@bot.command(name="reparer-perms")
 @commands.guild_only()
 @commands.has_permissions(administrator=True)
 async def setup(ctx):
-    guild = ctx.guild
-    await ctx.send("# ⏳ **CONFIGURATION EN COURS...**\n\n**Merci de patienter quelques instants.**")
-
-    role_non_verifie = await get_or_create_role(guild, NOM_ROLE_NON_VERIFIE)
-    await get_or_create_role(guild, NOM_ROLE_CANDIDAT)
-
-    roles_va = get_roles_par_noms(guild, ROLES_VA)
-    roles_staff = get_roles_par_noms(guild, ROLES_STAFF)
-
-    ancienne_cat = discord.utils.get(guild.categories, name="Salons Privés VA")
-    if ancienne_cat and ancienne_cat.name != NOM_CATEGORIE_VA:
-        try:
-            await ancienne_cat.edit(name=NOM_CATEGORIE_VA)
-        except discord.Forbidden:
-            pass
-
-    cat_va = await get_or_create_category(guild, NOM_CATEGORIE_VA)
-
-    await set_perm_if_needed(cat_va, guild.default_role, view_channel=False)
-    await set_perm_if_needed(cat_va, role_non_verifie, view_channel=False)
-    for r in roles_va:
-        await set_perm_if_needed(cat_va, r, view_channel=False)
-    for r in roles_staff:
-        await set_perm_if_needed(cat_va, r, view_channel=True)
-
-    salon_accueil = await get_or_create_accueil(guild, role_non_verifie)
-
-    for channel in guild.channels:
-        if channel.id == salon_accueil.id:
-            continue
-        if isinstance(channel, discord.CategoryChannel) and channel.id == cat_va.id:
-            continue
-        if not isinstance(channel, discord.CategoryChannel) and getattr(channel, "category_id", None) == cat_va.id:
-            continue
-
-        await set_perm_if_needed(channel, guild.default_role, view_channel=False)
-        await set_perm_if_needed(channel, role_non_verifie, view_channel=False)
-        for r in roles_va:
-            await set_perm_if_needed(channel, r, view_channel=True)
-
+    await ctx.send("# ⏳ **RÉPARATION DES PERMISSIONS...**\n\n**Merci de patienter.**")
+    salon_accueil, cat_va, roles_va, roles_staff = await reparer_permissions(ctx.guild)
     await ctx.send(
-        f"# ✅ **CONFIGURATION TERMINÉE !**\n\n"
-        f"**- Rôle d'accueil : `{NOM_ROLE_NON_VERIFIE}`**\n"
-        f"**- Rôle après validation : `{NOM_ROLE_CANDIDAT}`**\n"
-        f"**- Rôles VA autorisés : {', '.join(f'`{r.name}`' for r in roles_va) or 'aucun'}**\n"
-        f"**- Catégorie VA : `{NOM_CATEGORIE_VA}`**\n"
-        f"**- Salon d'accueil : {salon_accueil.mention}**\n\n"
-        f"**💡 Utilise `!lien-accueil` pour générer un lien d'invitation direct vers ce salon.**"
+        f"# ✅ **PERMISSIONS RÉPARÉES !**\n\n"
+        f"**- Les VA ne voient que leur propre salon.**\n"
+        f"**- Le staff (`TEAM LEADER`, `manager va`, `CEO`) voit tous les salons VA.**\n"
+        f"**- Les non-vérifiés ne voient que {salon_accueil.mention}.**\n\n"
+        f"**💡 Vérifie aussi qu'aucun rôle VA n'est donné par défaut à l'arrivée.**"
     )
 
 
@@ -505,18 +546,13 @@ async def setup(ctx):
 async def lien_accueil(ctx):
     salon = discord.utils.get(ctx.guild.text_channels, name=NOM_SALON_ACCUEIL)
     if not salon:
-        await ctx.send(f"# ❌ **SALON INTROUVABLE**\n\n**Le salon `{NOM_SALON_ACCUEIL}` n'existe pas. Lance `!setup` d'abord.**")
+        await ctx.send("# ❌ **SALON INTROUVABLE**\n\n**Lance `!reparer-perms`.**")
         return
     try:
-        invite = await salon.create_invite(
-            max_age=0, max_uses=0, unique=True,
-            reason="Lien d'accueil généré par le bot"
-        )
-        await ctx.send(f"# 🔗 **LIEN D'INVITATION DIRECT**\n\n**Vers {salon.mention} :**\n**{invite.url}**")
+        invite = await salon.create_invite(max_age=0, max_uses=0, unique=True, reason="Lien d'accueil")
+        await ctx.send(f"# 🔗 **LIEN D'ACCUEIL**\n\n**{invite.url}**")
     except discord.Forbidden:
-        await ctx.send("# ❌ **PERMISSION MANQUANTE**\n\n**Le bot n'a pas la permission Créer une invitation.**")
-    except discord.HTTPException as e:
-        await ctx.send(f"# ❌ **ERREUR**\n\n**Impossible de créer l'invitation : `{e}`**")
+        await ctx.send("# ❌ **Le bot n'a pas la permission Créer une invitation.**")
 
 
 @bot.command(name="promouvoir")
@@ -525,23 +561,17 @@ async def lien_accueil(ctx):
 async def promouvoir(ctx, membre: discord.Member, *, nouveau_role: str):
     role_cible = discord.utils.get(ctx.guild.roles, name=nouveau_role.strip())
     if not role_cible:
-        await ctx.send(f"# ❌ **RÔLE INTROUVABLE**\n\n**Le rôle `{nouveau_role}` n'existe pas. Rôles valides : {', '.join(ROLES_VA)}**")
+        await ctx.send(f"# ❌ **RÔLE INTROUVABLE**\n\n**{', '.join(ROLES_VA)}**")
         return
 
     roles_va_objets = get_roles_par_noms(ctx.guild, ROLES_VA)
     a_retirer = [r for r in roles_va_objets if r in membre.roles and r.id != role_cible.id]
-
     if a_retirer:
         await membre.remove_roles(*a_retirer, reason="Promotion VA")
     if role_cible not in membre.roles:
         await membre.add_roles(role_cible, reason="Promotion VA")
 
-    await ctx.send(
-        f"# 🎉 **PROMOTION VALIDÉE !**\n\n"
-        f"**Félicitations {membre.mention} !**\n"
-        f"**Tu passes officiellement au grade `{role_cible.name}`.**\n\n"
-        "**Merci pour ton travail et ta régularité, continues comme ça !**"
-    )
+    await ctx.send(f"# 🎉 **PROMOTION VALIDÉE !**\n\n**{membre.mention} passe au grade `{role_cible.name}`.**")
 
 
 @bot.command(name="rappel-post")
@@ -549,13 +579,13 @@ async def promouvoir(ctx, membre: discord.Member, *, nouveau_role: str):
 @commands.has_permissions(administrator=True)
 async def rappel_post(ctx):
     nb = await envoyer_rappel_poste(ctx.guild, manuel=True)
-    await ctx.send(f"# ✅ **RAPPEL ENVOYÉ**\n\n**Message transmis avec succès dans `{nb}` salon(s) VA.**")
+    await ctx.send(f"# ✅ **RAPPEL ENVOYÉ**\n\n**Dans `{nb}` salon(s) VA.**")
 
 
 @bot.command(name="heures-post")
 async def heures_post(ctx):
     heures = ", ".join(f"`{h:02d}:{m:02d}`" for h, m in HEURES_POST)
-    await ctx.send(f"# ⏰ **HEURES DE PUBLICATION**\n\n**Horaires configurés :** {heures}")
+    await ctx.send(f"# ⏰ **HEURES DE PUBLICATION**\n\n{heures}")
 
 
 @bot.command(name="call-formation")
@@ -564,11 +594,11 @@ async def heures_post(ctx):
 async def call_formation(ctx, *, contenu: str = ""):
     vocal, message = resoudre_vocal(ctx.guild, contenu)
     if vocal is None:
-        await ctx.send(f"# ❌ **VOCAL INTROUVABLE**\n\n**Aucun salon vocal nommé `{NOM_SALON_VOC_FORMATION}` trouvé.**")
+        await ctx.send(f"# ❌ **VOCAL INTROUVABLE**\n\n**`{NOM_SALON_VOC_FORMATION}`**")
         return
     message = message or "Session d'accompagnement et de suivi"
     await envoyer_call_formation(ctx.guild, vocal.id, message)
-    await ctx.send("# ✅ **CALL DE FORMATION ENVOYÉ**\n\n**Notification transmise dans tous les salons VA avec le lien d'appel.**")
+    await ctx.send("# ✅ **CALL DE FORMATION ENVOYÉ**")
 
 
 @bot.command(name="planifier-call")
@@ -578,14 +608,14 @@ async def planifier_call(ctx, date: str, heure: str, *, contenu: str = ""):
     try:
         dt = datetime.datetime.strptime(f"{date} {heure}", "%d/%m/%Y %H:%M").replace(tzinfo=TIMEZONE)
     except ValueError:
-        await ctx.send("# ❌ **FORMAT INVALIDE**\n\n**Utilise : `!planifier-call JJ/MM/AAAA HH:MM message`**")
+        await ctx.send("# ❌ **FORMAT INVALIDE**\n\n**`!planifier-call JJ/MM/AAAA HH:MM message`**")
         return
     if dt <= datetime.datetime.now(TIMEZONE):
-        await ctx.send("# ❌ **DATE DÉPASSÉE**\n\n**Cette date est déjà passée.**")
+        await ctx.send("# ❌ **DATE DÉPASSÉE**")
         return
     vocal, message = resoudre_vocal(ctx.guild, contenu)
     if vocal is None:
-        await ctx.send(f"# ❌ **VOCAL INTROUVABLE**\n\n**Aucun salon vocal `{NOM_SALON_VOC_FORMATION}`.**")
+        await ctx.send("# ❌ **VOCAL INTROUVABLE**")
         return
     message = message or "Session d'accompagnement et de suivi"
     data = charger_planifications()
@@ -596,7 +626,7 @@ async def planifier_call(ctx, date: str, heure: str, *, contenu: str = ""):
         "message": message, "vocal_id": vocal.id, "guild_id": ctx.guild.id,
     })
     sauvegarder_planifications(data)
-    await ctx.send(f"# 📅 **SESSION PLANIFIÉE**\n\n**Session `#{cid}` programmée pour le `{dt.strftime('%d/%m/%Y à %H:%M')}`.**")
+    await ctx.send(f"# 📅 **SESSION PLANIFIÉE**\n\n**`#{cid}` pour le `{dt.strftime('%d/%m/%Y à %H:%M')}`**")
 
 
 @bot.command(name="planifier-call-hebdo")
@@ -605,17 +635,17 @@ async def planifier_call(ctx, date: str, heure: str, *, contenu: str = ""):
 async def planifier_call_hebdo(ctx, jour: str, heure: str, *, contenu: str = ""):
     jour_key = jour.lower().strip()
     if jour_key not in JOURS_FR:
-        await ctx.send("# ❌ **JOUR INVALIDE**\n\n**Utilise : lundi, mardi, mercredi, jeudi, vendredi, samedi ou dimanche.**")
+        await ctx.send("# ❌ **JOUR INVALIDE**")
         return
     try:
         h, m = map(int, heure.split(":"))
         datetime.time(h, m)
     except ValueError:
-        await ctx.send("# ❌ **HEURE INVALIDE**\n\n**Format attendu : `HH:MM` (ex: `20:00`).**")
+        await ctx.send("# ❌ **HEURE INVALIDE**")
         return
     vocal, message = resoudre_vocal(ctx.guild, contenu)
     if vocal is None:
-        await ctx.send(f"# ❌ **VOCAL INTROUVABLE**\n\n**Aucun salon vocal `{NOM_SALON_VOC_FORMATION}`.**")
+        await ctx.send("# ❌ **VOCAL INTROUVABLE**")
         return
     message = message or "Session d'accompagnement et de suivi"
     data = charger_planifications()
@@ -626,11 +656,7 @@ async def planifier_call_hebdo(ctx, jour: str, heure: str, *, contenu: str = "")
         "message": message, "vocal_id": vocal.id, "guild_id": ctx.guild.id,
     })
     sauvegarder_planifications(data)
-    await ctx.send(
-        f"# 🔁 **SESSION HEBDOMADAIRE PLANIFIÉE**\n\n"
-        f"**Session `#{cid}` programmée chaque `{jour_key}` à `{h:02d}:{m:02d}`.**\n\n"
-        f"**💡 Pense à l'ajouter dans la variable `CALLS_HEBDO` pour la conserver après un redéploiement.**"
-    )
+    await ctx.send(f"# 🔁 **SESSION HEBDOMADAIRE PLANIFIÉE**\n\n**`#{cid}` chaque `{jour_key}` à `{h:02d}:{m:02d}`**")
 
 
 @bot.command(name="liste-calls")
@@ -645,7 +671,7 @@ async def liste_calls(ctx):
         desc = [f"**`#{c['id']}` — chaque {jours_inv.get(c['jour'])} à {c['heure']} — {c['message']}**" for c in data["recurrents"]]
         embeds.append(discord.Embed(title="🔁 **SESSIONS HEBDOMADAIRES**", description="\n".join(desc), color=discord.Color.purple()))
     if not embeds:
-        await ctx.send("# ℹ️ **AUCUNE SESSION PLANIFIÉE**\n\n**Aucun call n'est programmé pour le moment.**")
+        await ctx.send("# ℹ️ **AUCUNE SESSION PLANIFIÉE**")
         return
     for e in embeds:
         await ctx.send(embed=e)
@@ -661,9 +687,9 @@ async def annuler_call(ctx, call_id: int):
             if c["id"] == call_id:
                 data[section].remove(c)
                 sauvegarder_planifications(data)
-                await ctx.send(f"# ✅ **SESSION ANNULÉE**\n\n**La session `#{call_id}` a bien été supprimée.**")
+                await ctx.send(f"# ✅ **SESSION `#{call_id}` ANNULÉE**")
                 return
-    await ctx.send(f"# ❌ **SESSION INTROUVABLE**\n\n**Aucune session avec l'ID `#{call_id}`.**")
+    await ctx.send(f"# ❌ **SESSION `#{call_id}` INTROUVABLE**")
 
 
 @bot.command(name="aide")
@@ -671,20 +697,19 @@ async def aide(ctx):
     embed = discord.Embed(
         description=(
             "# 📖 **GUIDE DES COMMANDES**\n\n"
-            "**`!setup` — Configure le serveur (admin)**\n"
-            "**`!lien-accueil` — Lien direct vers le salon d'accueil (admin)**\n"
-            "**`!rappel-post` — Rappel immédiat de publication (admin)**\n"
-            "**`!call-formation message` — Lancer un call de formation (admin)**\n"
-            "**`!planifier-call JJ/MM/AAAA HH:MM message` — Session ponctuelle (admin)**\n"
-            "**`!planifier-call-hebdo lundi HH:MM message` — Session hebdomadaire (admin)**\n"
-            "**`!liste-calls` — Voir toutes les sessions planifiées**\n"
-            "**`!annuler-call ID` — Annuler une session (admin)**\n"
+            "**`!setup` / `!reparer-perms` — Configure et verrouille tous les salons (admin)**\n"
+            "**`!lien-accueil` — Lien vers `#accueil-verification` (admin)**\n"
+            "**`!rappel-post` — Rappel immédiat (admin)**\n"
+            "**`!call-formation message` — Call immédiat (admin)**\n"
+            "**`!planifier-call JJ/MM/AAAA HH:MM message` — Call ponctuel (admin)**\n"
+            "**`!planifier-call-hebdo lundi HH:MM message` — Call hebdo (admin)**\n"
+            "**`!liste-calls` — Liste des calls**\n"
+            "**`!annuler-call ID` — Annuler un call (admin)**\n"
             "**`!promouvoir @membre rôle` — Promouvoir un VA (admin)**\n"
-            "**`!heures-post` — Afficher les heures de publication**"
+            "**`!heures-post` — Heures de publication**"
         ),
         color=discord.Color.from_rgb(255, 200, 60)
     )
-    embed.set_footer(text="L'équipe Corpo • Toujours là pour vous accompagner")
     await ctx.send(embed=embed)
 
 
